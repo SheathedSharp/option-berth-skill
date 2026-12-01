@@ -2,7 +2,7 @@
 name: option-berth
 description: Use oberth to inspect and operate services for the current worktree, read the engine's failure reason and next step, tell a trustworthy listener observation from a sandbox limitation, and observe explicitly related local worktrees during parallel development.
 metadata:
-  version: "0.14.0"
+  version: "0.15.0"
   source: "github.com/SheathedSharp/option-berth"
 ---
 
@@ -26,13 +26,31 @@ oberth status --json --brief
 ```
 
 The brief document is the runtime facts: service states, declared and actual
-ports, `services[].health.status` when the key is present (the full document's
-`health_status`), the current exit reason and next step, the code-change and
-executable fields, in-flight `starting`, and the top-level `observation` when
-the listener table cannot be trusted. It leaves out the manifest copies, the git
-summary, the change ledger, and the attention handoff, which are most of a full
-`status --json`. Narrow it further with `--only api,worker` when the task is
-about named services.
+ports, per-service `port_holder` whenever a declared service's own live run
+does not hold its port, `services[].health.status` when the key is present (the
+full document's `health_status`), the current exit reason and next step, the
+code-change and executable fields, in-flight `starting`, an additive
+`diagnosis` object (`healthy`, `summary`, `root_causes[]`, `drifts[]`,
+`loops[]`, `next_actions[]`) whenever faults or drifts exist, and the
+top-level `observation` when the listener table cannot be trusted. It leaves
+out the manifest copies, the git summary, the change ledger, and the attention
+handoff, which are most of a full `status --json`. Narrow it further with
+`--only api,worker` when the task is about named services.
+
+When multiple services are broken or crashing repeatedly, read the causal
+root-cause view before chasing downstream symptoms:
+
+```sh
+oberth runtime inspect --json
+```
+
+`oberth runtime inspect --json` returns the Runtime World
+(`oberth.runtime.world/v1`), collapsing failure cascades into `root_causes[]`
+(with `impacted`, `first_error`, `command`), `loops[]` (`crash_loop` /
+`restart_thrash`), and ranked `next_actions[]` (`safety`: `read_only` /
+`local_restart` / `human_decision`). `status --json --brief` and full
+`status --json` carry the same `diagnosis` object additively when faults or
+drifts exist.
 
 Per-service keys are present only when the fact exists. A stopped service has
 no `health` or `port_actual`, and an absent `code_changed_since_start` means
@@ -78,7 +96,11 @@ For a service task, the default loop is:
    `oberth restart --only <service> --json`, or `oberth down --json`. A
    `started` service with `services[].ready: false` is not confirmed ready. It
    is not a failure. Without `--wait`, `up` publishes `next` when readiness is
-   unconfirmed; run that command instead of polling sockets. For an ad-hoc run,
+   unconfirmed; run that command instead of polling sockets. If a selected
+   service's declared fixed port is held by a stale unmanaged process from this
+   project, `oberth up --only <service> --replace --wait --json` is the
+   explicit opt-in takeover — ONLY after inspecting `port_holder` and never
+   over an unrelated foreign process without human decision. For an ad-hoc run,
    use `oberth restart --run <run_id>` instead of `restart --only`. A restart
    warning about changed sources or a rebuilt executable means the restart does
    not rebuild: report it, and build first when the task needs the new code.
@@ -98,12 +120,21 @@ For a service task, the default loop is:
 When a native Claude project explicitly enabled Oberth's lifecycle hooks, use
 that task's selected Runtime facts and hook-owned observation. Do not start a
 second runner. The hooks—not this skill—bind the native session, task generation
-and read-only scope, then return fresh evidence once through official Stop JSON.
-Without reviewed project enablement, ordinary `cld`/`claude` has no automatic
-attachment. The public `agent stream` bridge has been removed. See
-[references/attention.md](references/attention.md) for supported versions and limits.
+and read-only scope, support `PostToolUse` mid-turn note delivery in addition
+to `UserPromptSubmit` and `Stop`, and return fresh evidence once through
+official Stop JSON. Without reviewed project enablement, ordinary `cld`/`claude`
+has no automatic attachment. The public `agent stream` bridge has been removed.
+See [references/attention.md](references/attention.md) for supported versions
+and limits.
 
-For a task that uses oberth-managed services, a running ad-hoc run, or explicitly
+For tracked causal notes with zero provider configuration, read:
+
+```sh
+oberth attn notes [--all] --json
+```
+
+`notes` is always available without consent or keys. For a task that uses
+oberth-managed services, a running ad-hoc run, or explicitly
 related worktrees, read `oberth attn status --json` once at task entry. This reads
 local consent, not the provider; the default document is the decision plus a
 quality summary and still carries `quality.activity`. Add `--quality` only when

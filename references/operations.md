@@ -7,27 +7,32 @@ default guide for "start it and tell me why it is not running".
 ## Core loop
 
 1. Read `oberth status --json --brief`: the declared services, `running`,
-   `port_actual`, `services[].health.status` when the key is present (a stopped
-   service has no `health`; absence means unknown, not a negative result;
-   `unknown` with `reason: pending` means the first probe has not run yet), the
-   current exit reason and code, `code_changed_since_start`,
+   `port_actual`, per-service `port_holder` whenever a declared service's own
+   live run does not hold its port, `services[].health.status` when the key is
+   present (a stopped service has no `health`; absence means unknown, not a
+   negative result; `unknown` with `reason: pending` means the first probe has
+   not run yet), the current exit reason and code, `code_changed_since_start`,
    `executable_changed_since_start` (a directly-run binary rebuilt after the
    run started), the attributed listeners, `worktree.ad_hoc_runs` (each run's
    `run_id`, `name`, recorded `cmd`/`cwd`/`started_at` and `ports`),
-   `worktree.unowned_ports` (listeners no run owns), and the top-level
-   `observation`. `worktree.running_services` counts declared services only. A service that is still coming
-   up carries `services[].starting` with `starting.phase` (`waiting_dependency`,
-   `prepare`, `spawning`), `starting.waiting_on`, `starting.elapsed_ms`,
-   `starting.ready_timeout` and `starting.last_prepare_ms`. That is an
-   in-flight attempt, not a run: it does not count as `running`, so do not
-   report it as started and do not wait on it outside `up --wait`.
-   `--only api,worker` narrows which services are read and hashed.
+   `worktree.unowned_ports` (listeners no run owns), the additive `diagnosis`
+   object when faults or drifts exist, and the top-level `observation`.
+   `worktree.running_services` counts declared services only. A service that is
+   still coming up carries `services[].starting` with `starting.phase`
+   (`waiting_dependency`, `prepare`, `spawning`), `starting.waiting_on`,
+   `starting.elapsed_ms`, `starting.ready_timeout` and
+   `starting.last_prepare_ms`. That is an in-flight attempt, not a run: it does
+   not count as `running`, so do not report it as started and do not wait on it
+   outside `up --wait`. `--only api,worker` narrows which services are read
+   and hashed (and scopes `diagnosis`).
 2. Run the operation:
    `oberth up --wait --json` for the project, `oberth up --only api,worker --json`
-   for part of it, `oberth restart --only api --json` to re-apply the current
-   manifest to one service, or `oberth down --json` to stop the project.
-   Without `--wait`, `up` publishes `next` when readiness is unconfirmed; run
-   that command instead of polling sockets.
+   for part of it, `oberth up --only api --replace --wait --json` only after
+   inspecting `port_holder` to take over a stale unmanaged process on a
+   selected service's fixed port, `oberth restart --only api --json` to
+   re-apply the current manifest to one service, or `oberth down --json` to
+   stop the project. Without `--wait`, `up` publishes `next` when readiness is
+   unconfirmed; run that command instead of polling sockets.
 3. If it failed, match the evidence in the table below and read the log the
    reason names. `oberth logs <service> --once --json --run current
    --first-error` returns the first line of this run that matches the fixed
@@ -60,6 +65,85 @@ adds the manifest copies, the git summary, `drafts[]`, `changed`, and
 `attn_path`. Read it when the task is about one of those: which draft is waiting
 to be adopted, what changed since the last read, the repository summary, or the
 attention handoff. Stay on the brief document otherwise.
+
+`oberth status --watch` (`-w`) with `--interval <duration>` (default `1s`,
+minimum `250ms`) runs a live-refreshing human dashboard reusing `status` with
+`mark=false` so watching never moves `seen-cli.json`. It is strictly
+human-facing and incompatible with `--json` (passing `--watch --json`,
+`--interval` without `--watch`, or `--interval` below `250ms` fails with exit
+code `2`); agents should stay on `oberth status --json --brief` and
+`oberth runtime inspect --json`.
+
+## Causal diagnosis (`oberth runtime inspect --json` & `status.diagnosis`)
+
+When multiple services are failing, blocked by dependencies, or crashing
+repeatedly, read the causal root-cause view instead of chasing downstream
+symptoms:
+
+```sh
+oberth runtime inspect --json
+```
+
+It reduces the same facts `status` reads into one Runtime World document
+(`schema: "oberth.runtime.world/v1"`, ordered by `seq`, with `observed_at` and
+a clock-independent deterministic `revision`):
+
+- `coverage` (`observable`, `partial`, `blind`): how much this round saw, so a
+  blind round is never published as "nothing is running".
+- `health`: overall worktree verdict (`healthy`, `starting`, `drifted`,
+  `degraded`, `broken`, `idle`, `blind`).
+- `services[]`: each service carries `state` (`ready`, `starting`, `degraded`,
+  `crashed`, `crash_loop`, `port_conflict`, `blocked_by_dep`, `stopped`,
+  `unobserved`), `blocked_by`, `drifts[]`, and `first_error`.
+- `diagnosis` (`healthy`, `summary`, `root_causes[]`, `drifts[]`, `loops[]`,
+  `next_actions[]`):
+  - `root_causes[]` names each cause by `id`, `service`, `kind`, `severity`,
+    `summary`, `impacted` services, `evidence`, `first_error`, and executable
+    `command`. A port held by a non-oberth process stays its own root cause per
+    affected service (`port_occupied` after a failed bind, `unowned_listener`
+    when stopped while the port answers), with `oberth kill <port> && oberth up
+    --only <service> --wait` as `safety: human_decision`; a `previous_run` of
+    the same service keeps `oberth restart --only <service>` as
+    `local_restart`.
+  - `drifts[]` lists noticed drifts (`code_stale`, `binary_stale`,
+    `manifest_stale`, `port_occupied`, `unowned_listener`, `health_failing`,
+    `ready_timeout`, `service_crashed`, `start_failed`, `repeated_crash`,
+    `dependency_blocked`).
+  - `loops[]` detects `crash_loop` (10-minute window) and `restart_thrash`
+    (5-minute window).
+  - `next_actions[]` ranks actions by `priority` with `safety` (`read_only`,
+    `local_restart`, `human_decision`), `service`, `summary`, and `command`.
+
+Both full `oberth status --json` and `oberth status --json --brief` carry the
+same `diagnosis` object additively whenever faults or drifts exist (`--only`
+scopes it to the selected services).
+
+## Taking over an occupied fixed port (`oberth up --replace`)
+
+Plain `oberth up` never signals a process it did not start: a foreign or stale
+unmanaged listener is skipped with its `reason`, `port_holder`, and `hint`.
+`--replace` is the explicit opt-in takeover for a selected service's declared
+fixed port:
+
+- **Selection scope:** applies only to services explicitly selected by this
+  call. Services pulled into `--only`'s dependency closure keep the default safe
+  skip with their reason and hint.
+- **Read-only / managed boundaries:** `machine:` dependencies are never started
+  or stopped by `up`. Services `oberth` already runs stay skipped and keep
+  their existing run — use `oberth restart --only <service>` for own runs, not
+  `--replace`. `port: auto` services are unaffected because they declare no
+  fixed port to take over.
+- **Capability & failure rules:** `--replace` requires the runtime service's
+  `groups.start.replace` capability (an older host refuses and names
+  `oberth runtime service restart` and `oberth kill <port>`). Takeover uses the
+  same identity-checked kill path as `oberth kill <port>`; if the holder cannot
+  be stopped, listener observation is blind or bind-denied, or the port remains
+  occupied afterward, the service fails with `port_occupied` and no process is
+  started.
+- **Human decision boundary:** always inspect `port_holder` first. Use
+  `oberth up --only <service> --replace --wait --json` only for a stale
+  unmanaged process belonging to this project/build; never take over an
+  unrelated foreign process without explicit human decision.
 
 Use `up --wait` (or `--ready`) when readiness matters. It waits for listeners
 and configured health checks; a portless worker is ready when its run is active.
@@ -135,7 +219,8 @@ document. Read one shape, not both.
 |---|---|---|
 | `start_failed` | The command could not be started (missing executable, unusable cwd, or outside the home boundary). | Check `cmd` and `cwd`. There is no process log because no process ran. For `outside_home`, pass `--allow-outside-home` only when the person asks; otherwise report the refusal and its hint. |
 | `crashed` (non-zero exit) | The process ran and exited; the cause is in its output. | `oberth logs <service> --once --json --run current --first-error`, fix the generated file, data, or command the line names, then `up` again. |
-| `port_occupied` | The declared fixed port is owned by another process. `last_exit.port_holder` names the process observed at read time. | Do not kill an unrelated process and do not edit `oberth.yaml` to avoid it. Report the port, `last_exit.port_holder`, and let the person decide whether to free the port or change the manifest. |
+| `crash_loop` / `repeated_crash` | The service crashed repeatedly (counted over 10m; `restart_thrash` over 5m). | Inspect `oberth logs <service> --once --json --run current --first-error` and `diagnosis.root_causes[]` (`safety: read_only`); fix the root cause before restarting instead of looping `up`/`restart`. |
+| `port_occupied` | The declared fixed port is owned by another process. `worktree.services[].port_holder` / `last_exit.port_holder` names the holder at read time. | Inspect `port_holder` first. For a stale same-project unmanaged listener, use `oberth up --only <service> --replace --wait --json` (or `oberth restart --only <service>` for `previous_run`). For an unrelated foreign listener (`safety: human_decision`), never kill/replace or edit `oberth.yaml`; report the port and `port_holder` so the person decides. |
 | `ready_timeout` | The process started but did not listen or pass `health:` before the deadline. | Read its log; check the bind address, port, and health declaration. Fix the input, then `restart --only <service>`. An already-running instance is not stopped by this timeout. |
 | `dependency_not_ready` / `dependency_timeout` | A declared `depends_on` dependency did not resolve or become ready. | Read the **dependency's** log (`oberth logs <dependency> --once --json`), fix the dependency first, then `up` the dependent. The failure hint names the dependency. |
 | `stopped` / `exited` (code 0) | Normal stop or clean exit, not a failure. | Report the state; do not "recover" it. |
@@ -160,16 +245,21 @@ Rules for using the table:
 - After a fix, use `up --wait`, refresh `status --json --brief`, and report the
   observed facts rather than "it should work now".
 
-`last_exit.port_holder` has `port`, `pid`, `command`, and `kind`; a managed run
-adds `group`, `name`, and `run_id`, and a readable row can add `cwd` and
+`worktree.services[].port_holder` is published directly in both full
+`status --json` and `status --json --brief` whenever a declared service's own
+live run does not hold its port — both when running with another process/run
+owning `port_actual`, and when stopped/ended while a process still answers on
+its declared port (so `stopped` or `ended` is never misread as "the port is
+free"). It has `port`, `pid`, `command`, and `kind`; a managed run adds
+`group`, `name`, and `run_id`, and a readable row can add `cwd` and
 `bind_address`. `kind` is `oberth_run` (started by option-berth, possibly in
 another worktree), `previous_run` (an earlier generation of this service),
 `worktree_listener` (attributed to a worktree without a managed run), or
-`unknown`. It only covers the failed service's own port, not the machine's port
-table. When the holder has released the port or cannot be observed, the field
-is absent: that means "not observed at read time", not "the port is free".
-`up --json` publishes the same `services[].port_holder` shape for a
-`port_occupied` attempt.
+`unknown`. `last_exit.port_holder` (for `port_occupied`) and `up --json`'s
+`services[].port_holder` carry the same shape, covering only the service's own
+port, not the machine's port table. When the snapshot did not show another
+owner, the field is absent: that means "not observed at read time", not proof
+that option-berth started the listener or that the port is free.
 
 `status --json` also publishes `exits[]`, the last five ended runs newest
 first; it is history, not the current failure set. Use
