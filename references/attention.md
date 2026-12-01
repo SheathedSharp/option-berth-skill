@@ -29,6 +29,44 @@ facts instead of buying an assessment merely to increase call counts.
 The complete adapter contract is in
 [`docs/agent/attn-adapter.md`](https://github.com/SheathedSharp/option-berth/blob/main/docs/agent/attn-adapter.md).
 
+## Deterministic notes (`oberth attn notes`)
+
+Attention Notes are deterministic facts derived from Runtime World reductions.
+They are always available with zero provider configuration, no key, no network,
+and no consent:
+
+```sh
+oberth attn notes [--all] [--project <path>] [--json]
+```
+
+`notes` reads what the Runtime Service persisted to
+`BERTH_HOME/attention/notes/<worktree_id>.json` (lifecycle: `open`, `triaged`,
+`delivered`, `resolved`, `suppressed`), or derives notes live from
+`oberth runtime inspect` when no host has persisted any yet
+(`oberth.attn.notes/v1`). `--all` includes resolved history and `--project`
+selects another worktree. `oberth attn status` surfaces a `notes` summary
+whenever notes exist (human view adds `loop` `Notes ──▶ Triage ──▶ Hooks`
+directly under `Attention:` and reports `last_status: "observing"` for an
+active hook delivery lease), and human `oberth status` shows a `notes` line
+under its header ending in `oberth attn notes --json` while any note is open.
+
+## Provider presets and triage modes (`oberth attn config`)
+
+`oberth attn config` is the only verb that writes credentials (and does not grant
+consent). Presets fill common conventions without restricting custom endpoints:
+
+- `openrouter` (`decisions`), `typesafe` (`decisions`), `openai` (`openai_chat`),
+  `anthropic` (`anthropic`), and `ollama` (`openai_chat` loopback
+  `http://127.0.0.1:11434/v1/chat/completions`, reporting
+  `key_source: "loopback"` with no key required).
+
+`--mode strict|assist|reconcile` (or `BERTH_ATTN_MODE`, defaulting to `assist`)
+controls how far triage may go: `strict` adds no recommendation; `assist` adds a
+bounded summary and one recommended option; `reconcile` adds
+`auto_reconcile_eligible` only when all local-restart safety gates pass (still
+not an automatic action). Native runtime triage appends its assessment records
+(status and fixed reason when unavailable) to `$BERTH_HOME/quality/events.ndjson`.
+
 ## Verify before acting
 
 Read the exact path from the current status. Do not scan `BERTH_HOME`. Refresh
@@ -61,13 +99,36 @@ person's settings on your own. The CLI prints a configuration for review, not
 an installation. The [CLI contract](https://github.com/SheathedSharp/option-berth/blob/main/docs/cli/handoff.md#native-claude-project-hooks)
 owns flags, configuration examples, support boundaries and output details.
 
-When enabled, UserPromptSubmit binds exact worktree, opaque session and task
-generation. A fixed conservative summary—not the prompt/transcript—goes to
-assessment. Explicit project service selectors or exact already-recorded run
-IDs and read-only options supply the scope; do not guess ownership by name.
-Missing scope/permission/configuration or a pure-edit session reports a reason.
-No service or manifest is created. Reuse the selected Runtime facts even when
-Attention is off, and retain unknown observation rather than treating it as down.
+When enabled, `agent claude-hook` handles `UserPromptSubmit`, `PostToolUse`,
+`Stop`, `StopFailure`, and `SessionEnd` JSON envelopes. `UserPromptSubmit` binds
+exact worktree, opaque session and task generation. A fixed conservative
+summary—not the prompt/transcript—goes to assessment. Explicit `--service`
+selectors or exact already-recorded `--run` IDs and read-only options supply the
+scope; do not guess ownership by name. When `--service` and `--run` are omitted
+and the worktree holds a valid `oberth.yaml`, the hook automatically scopes itself
+to the manifest's declared services (an explicit selector always wins; a
+worktree with no manifest still returns `scope_required`). Missing
+scope/permission/configuration or a pure-edit session reports a reason; when
+known, runtime-context unavailability is qualified as
+`runtime_context_unavailable:runtime_service_required`,
+`runtime_context_unavailable:project_not_registered_in_runtime`, or
+`runtime_context_unavailable:timeout` (unknown Prepare failures stay
+unqualified). No service or manifest is created. Reuse the selected Runtime facts
+even when Attention is off, and retain unknown observation rather than treating
+it as down.
+
+`PostToolUse` is the mid-turn delivery path: it takes no delivery lease, skips
+the key derivation and consent work of a task boundary, reads this worktree's
+notes file under lock, and emits `hookSpecificOutput: {hookEventName:
+"PostToolUse", additionalContext: "..."}` capped at 500 runes. Each
+`(note, world_revision)` pair is delivered once; it stays silent under
+`OBERTH_CLAUDE_TASK_MODE=edit` or when the worktree has no notes file.
+`--print-config` includes `PostToolUse` without `onFailure` so a slow disk never
+blocks a tool call (keep `UserPromptSubmit`'s `onFailure: "block"`).
+`oberth doctor --only claude_hooks` runs a read-only check of the project's
+committable `.claude/settings.json` (never reading `settings.local.json` or
+user-global Claude config, and never writing hooks) and warns if a hard-coded
+`timeout` is below 20 seconds or `--lease` is shorter than the hook budget.
 
 The hook owns one existing runner, including scoped changes/reconnect/cache.
 Do not create another follow session. At Stop it cancels/joins observation and
